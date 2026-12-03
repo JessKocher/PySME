@@ -55,6 +55,8 @@ def _setup(dll, atmo, *, geom=None, depth=None, scattering=False):
     if depth is not None:
         model.depth = depth
     dll.SetLibraryPath()
+    # Earlier tests in the same process can leave strict line info mode set
+    dll.SetLineInfoMode(0)
     dll.InputLineList(_make_linelist())
     dll.InputModel(5750.0, 2.5 if model.geom == "SPH" else 4.5, 2.0, model)
     dll.InputAbund(Abund(monh=0.0, pattern="Asplund2009"))
