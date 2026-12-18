@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Tests for RBF atmosphere-grid interpolation (RbfGrid, interpolate_RBF)."""
+import os
 import warnings
 
 import numpy as np
@@ -43,8 +44,8 @@ def _make_synthetic_grid(
     temp_value and placeholder values for the other fields.
 
     The abundances are _SOLAR_H12 with abund_shift added to the metals:
-    a constant, or a function of monh (e.g. solar + monh, like a realized
-    pattern). They are stored in "sme" format, like a real grid.
+    a constant, or a function of monh (e.g. solar + monh, the composition a
+    real grid stores). They are stored in "sme" format, like a real grid.
     """
     combos = [(t, g, m) for t in teffs for g in loggs for m in monhs]
     natmo = len(combos)
@@ -71,8 +72,15 @@ def _make_synthetic_grid(
         intended_h12[2:] += shift
         grid["abund"][i] = Abund.totype(intended_h12, "sme", raw=True)
     if geom == "SPH":
-        grid["height"] = np.tile(np.linspace(0.0, 1.0, ndep), (natmo, 1))
+        # Decreasing with depth, as in a real model
+        grid["height"] = np.tile(np.linspace(1e9, 0.0, ndep), (natmo, 1))
     return grid
+
+
+def _cached_rbf_grid(interpolator):
+    # The one RbfGrid the interpolator has built so far
+    (rbf_grid,) = interpolator.rbf_grids.values()
+    return rbf_grid
 
 
 def test_rbf_cache_invalidated_on_source_change():
@@ -91,6 +99,32 @@ def test_rbf_cache_invalidated_on_source_change():
     assert np.allclose(atmo_a.temp, 5000.0)
     assert np.allclose(atmo_b.temp, atmo_b_fresh.temp)
     assert not np.allclose(atmo_b.temp, atmo_a.temp)
+
+
+def test_rbf_cache_keyed_by_grid_object_not_source_name():
+    teffs, loggs, monhs = [4900.0, 5100.0], [3.8, 4.2], [-0.2, 0.2]
+    grid_a = _make_synthetic_grid("same_name", teffs, loggs, monhs, temp_value=5000.0)
+    grid_b = _make_synthetic_grid("same_name", teffs, loggs, monhs, temp_value=6000.0)
+
+    interpolator = AtmosphereInterpolator(interp="RBF")
+    atmo_a = interpolator.interp_atmo_grid(grid_a, 5000.0, 4.0, 0.0)
+    atmo_b = interpolator.interp_atmo_grid(grid_b, 5000.0, 4.0, 0.0)
+
+    assert np.allclose(atmo_a.temp, 5000.0)
+    assert np.allclose(atmo_b.temp, 6000.0)
+
+
+def test_rbf_cache_reused_for_the_same_grid_object():
+    teffs, loggs, monhs = [4900.0, 5100.0], [3.8, 4.2], [-0.2, 0.2]
+    grid = _make_synthetic_grid("reused_grid", teffs, loggs, monhs, temp_value=5000.0)
+
+    interpolator = AtmosphereInterpolator(interp="RBF")
+    interpolator.interp_atmo_grid(grid, 5000.0, 4.0, 0.0)
+    cached = dict(interpolator.rbf_grids)
+    interpolator.interp_atmo_grid(grid, 4950.0, 3.9, 0.1)
+
+    assert len(cached) == 1
+    assert all(interpolator.rbf_grids[key] is rbf for key, rbf in cached.items())
 
 
 def _single_monh_grid():
@@ -115,7 +149,7 @@ def test_rbf_handles_single_valued_metallicity_axis():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         atmo = interpolator.interp_atmo_grid(_single_monh_grid(), 4900.0, 3.8, 0.0)
-    assert list(interpolator.rbf_grid.active_axes) == [True, True, False]
+    assert list(_cached_rbf_grid(interpolator).active_axes) == [True, True, False]
     assert np.all(np.isfinite(atmo.temp))
     assert np.allclose(atmo.temp, _log_linear_temp(4900.0, 3.8), rtol=1e-6)
 
@@ -322,7 +356,7 @@ def test_rbf_drops_and_reports_model_with_non_positive_values(caplog):
     assert len(warnings) == 1
     assert "Teff=5100, log(g)=3.8, [M/H]=0.2" in warnings[0]
     assert "xna=-1 at depth point 0" in warnings[0]
-    assert interpolator.rbf_grid.gridpoints == len(grid) - 1
+    assert _cached_rbf_grid(interpolator).gridpoints == len(grid) - 1
     assert np.all(np.isfinite(atmo.xna))
 
 
@@ -338,28 +372,47 @@ def test_rbf_rejects_grid_with_several_models_at_one_point():
         interpolator.interp_atmo_grid(grid, 5000.0, 4.0, 0.0)
 
 
-def test_rbf_abundance_stays_consistent_with_interpolated_metallicity():
-    # Each model's abundances are solar shifted by its own monh, like the
-    # realized patterns in marcs2014.sav
+def _abundance_grid():
+    # Each model stores solar shifted by its own monh, like marcs2014.sav
     teffs, loggs, monhs = [4900.0, 5100.0], [3.8, 4.2], [-2.0, -1.0, 0.0]
-    grid = _make_synthetic_grid(
+    return _make_synthetic_grid(
         "abundance_grid", teffs, loggs, monhs, temp_value=5000.0,
         abund_shift=lambda monh: monh,
     )
+
+
+def test_rbf_abundance_stays_consistent_with_interpolated_metallicity():
+    # Since 1.3.0 the pattern of a grid model excludes [M/H], and A(X) is the
+    # pattern plus [M/H]
     interpolator = AtmosphereInterpolator(interp="RBF")
-
     query_monh = -1.4  # between two grid values
-    atmo = interpolator.interp_atmo_grid(grid, 5000.0, 4.0, query_monh)
+    atmo = interpolator.interp_atmo_grid(_abundance_grid(), 5000.0, 4.0, query_monh)
 
-    # The abundances must match the atmosphere's own interpolated monh (which is
-    # only close to the query), not those of the nearest grid point
-    expected_fe = _SOLAR_H12[elements_dict["Fe"]] + atmo.monh
+    # A(Fe) must follow the atmosphere's own interpolated monh (which is only
+    # close to the query), not that of the nearest grid point
+    solar_fe = _SOLAR_H12[elements_dict["Fe"]]
+    assert np.isclose(atmo.abund.pattern["Fe"], solar_fe, atol=1e-6)
+    assert np.isclose(atmo.abund.A["Fe"], solar_fe + atmo.monh, atol=1e-6)
 
-    assert np.isclose(atmo.abund.get_pattern_abundance("Fe"), expected_fe, atol=1e-6)
+
+def test_rbf_abundance_pattern_matches_corner_method():
+    grid = _abundance_grid()
+    rbf = AtmosphereInterpolator(interp="RBF").interp_atmo_grid(
+        grid, 5000.0, 4.0, -1.4
+    )
+    corner = AtmosphereInterpolator(interp="TAU").interp_atmo_grid(
+        grid, 5000.0, 4.0, -1.4
+    )
+
+    np.testing.assert_allclose(
+        rbf.abund.get_pattern("H=12", raw=True),
+        corner.abund.get_pattern("H=12", raw=True),
+        atol=1e-6,
+        equal_nan=True,
+    )
 
 
 def test_rbf_interpolates_spherical_geometry():
-    # The only synthetic SPH test: height is interpolated together with radius
     teffs, loggs, monhs = [4500.0, 4700.0], [2.0, 2.4], [-0.5, 0.0]
     ndep = 4
     grid = _make_synthetic_grid(
@@ -374,6 +427,235 @@ def test_rbf_interpolates_spherical_geometry():
     assert atmo.radius > 0
     # The helper uses radius=1e11 for SPH grids (1 for PP)
     assert np.isclose(atmo.radius, 1e11, rtol=0.5)
+
+
+def _height_grid():
+    # Height 0 at depth point 3 in every model, with depth steps that grow
+    # as log(g) decreases, like the scale height of a real model
+    teffs, loggs, monhs = [4500.0, 4700.0], [1.0, 2.0, 3.0], [-0.5, 0.0]
+    grid = _make_synthetic_grid(
+        "height_grid", teffs, loggs, monhs, temp_value=4600.0, ndep=6, geom="SPH",
+    )
+    profile = np.array([3.0, 2.0, 1.0, 0.0, -1.0, -2.0])
+    for i, logg in enumerate(grid["logg"]):
+        grid["height"][i] = profile * 10 ** (12 - logg)
+    return grid
+
+
+def test_rbf_height_rebuilt_from_depth_steps():
+    grid = _height_grid()
+    interpolator = AtmosphereInterpolator(interp="RBF", geom="SPH")
+
+    at_node = interpolator.interp_atmo_grid(grid, 4500.0, 2.0, 0.0)
+    between = interpolator.interp_atmo_grid(grid, 4600.0, 1.6, -0.25)
+
+    assert _cached_rbf_grid(interpolator).height_anchor == 3
+    node = (grid["teff"] == 4500.0) & (grid["logg"] == 2.0) & (grid["monh"] == 0.0)
+    np.testing.assert_allclose(at_node.height, grid["height"][node][0], rtol=1e-9)
+    assert between.height[3] == 0
+    assert np.all(np.diff(between.height) < 0)
+
+
+def test_rbf_height_without_common_zero():
+    # Heights from a formula: depth steps scale like a scale height, and the
+    # zero point moves with [M/H], so no depth point has height 0 in every
+    # model (as if height were 0 at tau5000 = 1). Between grid points the
+    # exact height is known.
+    profile = np.array([3.0, 2.0, 1.0, 0.0, -1.0, -2.0])
+
+    def height(teff, logg, monh):
+        scale = 10 ** (12 - logg) * teff / 4600.0
+        return profile * scale + 0.4 * scale * (1 + 0.5 * monh)
+
+    teffs, loggs = [4400.0, 4600.0, 4800.0, 5000.0], [1.0, 1.5, 2.0, 2.5, 3.0]
+    monhs = [-1.0, -0.5, 0.0, 0.5]
+    grid = _make_synthetic_grid(
+        "no_zero_grid", teffs, loggs, monhs, temp_value=4600.0, ndep=6, geom="SPH",
+    )
+    for i in range(len(grid)):
+        grid["height"][i] = height(grid["teff"][i], grid["logg"][i], grid["monh"][i])
+        grid["radius"][i] = 10 ** (12.5 - 0.5 * grid["logg"][i])
+    interpolator = AtmosphereInterpolator(interp="RBF", geom="SPH")
+
+    rng = np.random.default_rng(2)
+    for point in rng.uniform([4450, 1.1, -0.9], [4950, 2.9, 0.4], size=(30, 3)):
+        atmo = interpolator.interp_atmo_grid(grid, *point)
+        exact = height(*point)
+        error = np.abs(atmo.height - exact) / np.abs(np.gradient(exact))
+        assert np.all(np.diff(atmo.height) < 0)
+        assert np.max(error) < 0.03  # in depth steps
+
+
+def test_rbf_drops_and_reports_model_with_height_not_decreasing(caplog):
+    grid = _height_grid()
+    bad = (grid["teff"] == 4700.0) & (grid["logg"] == 3.0) & (grid["monh"] == 0.0)
+    row = np.flatnonzero(bad)[0]
+    grid["height"][row, 2] = grid["height"][row, 1]
+
+    interpolator = AtmosphereInterpolator(interp="RBF", geom="SPH")
+    with caplog.at_level("WARNING", logger="pysme.atmosphere.interpolation"):
+        atmo = interpolator.interp_atmo_grid(grid, 4600.0, 2.5, -0.25)
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "Teff=4700, log(g)=3, [M/H]=0" in warnings[0]
+    assert "height not decreasing from depth point 1 to 2" in warnings[0]
+    assert _cached_rbf_grid(interpolator).gridpoints == len(grid) - 1
+    assert np.all(np.diff(atmo.height) < 0)
+
+
+@skipif_lfs
+@pytest.mark.parametrize(
+    "point", [(6935.21, 3.44, -1.88), (5663.59, 1.7, 0.52), (6121.9, 2.36, -4.85)]
+)
+def test_rbf_height_decreases_on_marcs2014(lfs_atmo, point):
+    # Interpolating log10(height + radius) gave a height that rises at the
+    # deepest points here, which SMElib refuses
+    grid = SavFile(lfs_atmo.get("marcs2014.sav"), source="marcs2014.sav", lfs=lfs_atmo)
+    interpolator = AtmosphereInterpolator(interp="RBF", geom="SPH", lfs_atmo=lfs_atmo)
+
+    atmo = interpolator.interp_atmo_grid(grid, *point)
+
+    assert np.all(np.diff(atmo.height) < 0)
+
+
+def _mixed_geometry_grid(drop=()):
+    # Spherical models up to logg 3.0, plane-parallel from 3.5, like MARCS;
+    # drop lists (teff, logg) points to leave out at every monh
+    teffs, loggs, monhs = [4500.0, 4700.0, 4900.0], [2.5, 3.0, 3.5, 4.0], [-0.5, 0.0]
+    grid = _make_synthetic_grid(
+        "mixed_grid", teffs, loggs, monhs, temp_value=4600.0, ndep=4, geom="SPH",
+    )
+    pp = np.asarray(grid["logg"]) >= 3.5
+    grid["radius"][pp] = 1
+    grid["height"][pp] = 0.0
+    keep = np.ones(len(grid), dtype=bool)
+    for teff, logg in drop:
+        keep &= ~((grid["teff"] == teff) & (grid["logg"] == logg))
+    return grid[keep]
+
+
+@pytest.mark.parametrize(
+    "point, geom",
+    [
+        ((4600.0, 2.7, -0.25), "SPH"),  # all cell models spherical
+        ((4500.0, 3.0, 0.0), "SPH"),  # on a spherical grid point
+        ((4600.0, 3.2, -0.25), "PP"),  # cell has both geometries
+        ((4600.0, 3.7, -0.25), "PP"),  # all cell models plane-parallel
+        # Outside the grid the edge models decide, as in the corner method
+        ((4400.0, 2.7, -0.25), "SPH"),  # below the Teff range
+        ((4600.0, 2.7, 0.2), "SPH"),  # above the [M/H] range
+        ((4600.0, 2.3, -0.25), "SPH"),  # below the logg range
+        ((4600.0, 4.3, -0.25), "PP"),  # above the logg range
+        ((4400.0, 3.2, -0.25), "PP"),  # below the Teff range, mixed edge
+    ],
+)
+def test_rbf_automatic_geometry_follows_cell_models(point, geom):
+    interpolator = AtmosphereInterpolator(interp="RBF", geom=None)
+    atmo = interpolator.interp_atmo_grid(_mixed_geometry_grid(), *point)
+
+    assert atmo.geom == geom
+    assert atmo.geom_auto
+    if geom == "SPH":
+        assert np.all(np.isfinite(atmo.height))
+        assert np.isclose(atmo.radius, 1e11, rtol=0.5)
+    else:
+        assert atmo.radius == 0
+
+
+def test_rbf_automatic_geometry_matches_explicit_geometry():
+    grid = _mixed_geometry_grid()
+    auto = AtmosphereInterpolator(interp="RBF", geom=None)
+    sph = AtmosphereInterpolator(interp="RBF", geom="SPH")
+
+    atmo_auto = auto.interp_atmo_grid(grid, 4600.0, 2.7, -0.25)
+    atmo_sph = sph.interp_atmo_grid(grid, 4600.0, 2.7, -0.25)
+
+    np.testing.assert_array_equal(atmo_auto.temp, atmo_sph.temp)
+    np.testing.assert_array_equal(atmo_auto.height, atmo_sph.height)
+    assert atmo_auto.radius == atmo_sph.radius
+
+
+def test_rbf_automatic_geometry_chooses_again_each_call():
+    grid = _mixed_geometry_grid()
+    interpolator = AtmosphereInterpolator(interp="RBF", geom=None)
+
+    first = interpolator.interp_atmo_grid(grid, 4600.0, 2.7, -0.25)
+    second = interpolator.interp_atmo_grid(grid, 4600.0, 3.7, -0.25)
+    third = interpolator.interp_atmo_grid(grid, 4600.0, 2.7, -0.25)
+
+    assert (first.geom, second.geom, third.geom) == ("SPH", "PP", "SPH")
+    assert interpolator.geom is None
+
+
+def test_rbf_automatic_geometry_does_not_extrapolate_spherical_models(caplog):
+    # Without the logg 3.5 models at Teff 4500 and 4700, the cell around the
+    # query has only spherical models, all at logg 3.0 below the query
+    grid = _mixed_geometry_grid(drop=[(4500.0, 3.5), (4700.0, 3.5)])
+    interpolator = AtmosphereInterpolator(interp="RBF", geom=None)
+
+    with caplog.at_level("INFO", logger="pysme.atmosphere.interpolation"):
+        atmo = interpolator.interp_atmo_grid(grid, 4600.0, 3.2, -0.25)
+
+    assert atmo.geom == "PP"
+    assert not any("outside grid range" in r.getMessage() for r in caplog.records)
+
+    # Also when the query is outside the grid on another axis
+    assert interpolator.interp_atmo_grid(grid, 4400.0, 3.2, -0.25).geom == "PP"
+
+
+def test_rbf_automatic_geometry_extrapolates_from_last_two_grid_values():
+    # Above the [M/H] range the corner method extrapolates from [M/H] -0.5
+    # and 0.0; one of those models is plane-parallel
+    grid = _mixed_geometry_grid()
+    pp = (grid["logg"] == 3.0) & (grid["monh"] == -0.5) & (grid["teff"] == 4500.0)
+    grid["radius"][pp] = 1
+    grid["height"][pp] = 0.0
+    point = (4600.0, 2.7, 0.2)
+
+    rbf = AtmosphereInterpolator(interp="RBF", geom=None)
+    corner = AtmosphereInterpolator(interp="TAU", geom=None)
+
+    assert rbf.interp_atmo_grid(grid, *point).geom == "PP"
+    assert corner.interp_atmo_grid(grid, *point).geom == "PP"
+
+
+def test_rbf_automatic_geometry_in_a_hole_follows_fit_models():
+    # No model at the corners of the cell around the query; all models of
+    # the grid, and so of the fit, are spherical
+    grid = _make_synthetic_grid(
+        "hole_grid", [4500.0, 4700.0, 4900.0, 5100.0], [2.0, 2.5, 3.0, 3.5],
+        [-0.5, 0.0], temp_value=4600.0, ndep=4, geom="SPH",
+    )
+    hole = np.isin(grid["teff"], [4700.0, 4900.0]) & np.isin(grid["logg"], [2.5, 3.0])
+    grid = grid[~hole]
+    interpolator = AtmosphereInterpolator(interp="RBF", geom=None)
+
+    atmo = interpolator.interp_atmo_grid(grid, 4800.0, 2.7, -0.25)
+
+    assert atmo.geom == "SPH"
+    assert atmo.radius > 1
+
+
+@skipif_lfs
+@pytest.mark.parametrize(
+    "point, geom",
+    [
+        ((4550.0, 2.9, -0.1), "SPH"),
+        ((5550.0, 3.7, -0.1), "PP"),
+        ((2400.0, 1.0, 0.0), "SPH"),
+        ((4000.0, 1.5, 1.2), "SPH"),
+    ],
+    ids=["giant", "boundary", "giant_below_teff", "giant_above_monh"],
+)
+def test_rbf_automatic_geometry_matches_corner_method(lfs_atmo, point, geom):
+    grid = SavFile(lfs_atmo.get("marcs2014.sav"), source="marcs2014.sav", lfs=lfs_atmo)
+
+    rbf = AtmosphereInterpolator(interp="RBF", geom=None, lfs_atmo=lfs_atmo)
+    corner = AtmosphereInterpolator(interp="TAU", geom=None, lfs_atmo=lfs_atmo)
+
+    assert rbf.interp_atmo_grid(grid, *point).geom == geom
+    assert corner.interp_atmo_grid(grid, *point).geom == geom
 
 
 def test_rbf_out_of_domain_raises_with_error_policy():
@@ -513,3 +795,78 @@ def test_rbf_interpolation_matches_real_grid_pp(lfs_atmo):
     lo_si, hi_si = sorted((si_lo, si_up))
     si_margin = max(0.1 * (hi_si - lo_si), 0.05)
     assert lo_si - si_margin <= si_between <= hi_si + si_margin
+
+
+# TAU (corner models) vs RBF on marcs2014, cool to hot in each geometry; all
+# points are off-grid on every axis and inside complete grid cells. The
+# largest differences measured (Dec 2026) were 0.26% in T and 0.025 dex in
+# log Pe (log tau range of both models, within -4..1), and 0.0077 in the
+# normalized flux at 6550-6574 A (Teff 7400, PP). The thresholds are about
+# twice that.
+TAU_RBF_MAX_REL_TEMP = 0.005
+TAU_RBF_MAX_LOG_PE = 0.05
+TAU_RBF_MAX_FLUX = 0.015
+_K_BOLTZMANN = 1.380649e-16  # erg/K
+
+
+def _temp_and_log_pe(atmo, log_tau):
+    atmo_log_tau = np.log10(atmo.tau)
+    temp = np.interp(log_tau, atmo_log_tau, atmo.temp)
+    log_pe = np.log10(atmo.xne * _K_BOLTZMANN * atmo.temp)
+    return temp, np.interp(log_tau, atmo_log_tau, log_pe)
+
+
+def _synthesize_marcs2014(geom, point, interp):
+    from pysme.linelist.vald import ValdFile
+    from pysme.sme import SME_Structure
+    from pysme.synthesize import synthesize_spectrum
+
+    sme = SME_Structure()
+    sme.teff, sme.logg, monh = point
+    sme.vmic, sme.vmac, sme.vsini = 1, 1, 1
+    sme.abund = Abund(monh=monh, pattern="asplund2009")
+    sme.linelist = ValdFile(os.path.join(os.path.dirname(__file__), "testcase1.lin"))
+    sme.atmo.source = "marcs2014.sav"
+    sme.atmo.method = "grid"
+    sme.atmo.geom = geom
+    sme.atmo.depth = "RHOX"
+    sme.atmo.interp = interp
+    sme.wran = [[6550, 6574]]
+    sme.vrad_flag = "none"
+    sme.cscale_flag = "none"
+    return np.asarray(synthesize_spectrum(sme).synth[0])
+
+
+@skipif_lfs
+@pytest.mark.parametrize(
+    "geom, point",
+    [
+        ("SPH", (4400.0, 2.2, -0.6)),
+        ("SPH", (5400.0, 2.7, -0.4)),
+        ("SPH", (6400.0, 3.2, -0.1)),
+        ("PP", (5777.0, 4.44, 0.1)),
+        ("PP", (6600.0, 4.3, -0.1)),
+        ("PP", (7400.0, 4.3, -0.1)),
+    ],
+    ids=lambda v: v if isinstance(v, str) else f"{v[0]:.0f}",
+)
+def test_rbf_matches_tau_interpolation(require_smelib, lfs_atmo, geom, point):
+    atmos = [
+        AtmosphereInterpolator(
+            interp=interp, geom=geom, depth="RHOX", lfs_atmo=lfs_atmo
+        ).interp_atmo_grid("marcs2014.sav", *point)
+        for interp in ("TAU", "RBF")
+    ]
+    lo = max(-4.0, *(np.log10(atmo.tau).min() for atmo in atmos))
+    hi = min(1.0, *(np.log10(atmo.tau).max() for atmo in atmos))
+    log_tau = np.linspace(lo, hi, 51)
+    (temp_tau, pe_tau), (temp_rbf, pe_rbf) = (
+        _temp_and_log_pe(atmo, log_tau) for atmo in atmos
+    )
+
+    assert np.max(np.abs(temp_rbf / temp_tau - 1)) < TAU_RBF_MAX_REL_TEMP
+    assert np.max(np.abs(pe_rbf - pe_tau)) < TAU_RBF_MAX_LOG_PE
+
+    flux_tau = _synthesize_marcs2014(geom, point, "TAU")
+    flux_rbf = _synthesize_marcs2014(geom, point, "RBF")
+    assert np.max(np.abs(flux_rbf - flux_tau)) < TAU_RBF_MAX_FLUX

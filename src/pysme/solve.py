@@ -7,7 +7,7 @@ And also determines the best fit parameters
 import json
 import logging
 import warnings
-from copy import copy, deepcopy
+from copy import deepcopy
 from numbers import Number, Real
 from os.path import splitext
 
@@ -21,7 +21,6 @@ from tqdm import tqdm
 from . import __file_ending__
 from .abund import Abund
 from .atmosphere.atmosphere import AtmosphereError
-from .atmosphere.interpolation import AtmosphereInterpolator
 from .atmosphere.krzfile import KrzFile
 from .atmosphere.savfile import SavFile
 from .large_file_storage import setup_lfs
@@ -39,25 +38,6 @@ logger = logging.getLogger(__name__)
 
 clight = speed_of_light * 1e-3  # km/s
 warnings.filterwarnings("ignore", category=OptimizeWarning)
-
-
-def _least_squares_cost(residuals, loss, f_scale):
-    """Evaluate SciPy's objective on the final, accepted synthetic spectrum."""
-    residuals = np.asarray(residuals, dtype=float)
-    if loss == "linear":
-        return 0.5 * np.sum(residuals**2)
-    z = (residuals / f_scale)**2
-    if loss == "soft_l1":
-        rho = 2 * z / (np.sqrt(1 + z) + 1)
-    elif loss == "huber":
-        rho = np.where(z <= 1, z, 2 * np.sqrt(z) - 1)
-    elif loss == "cauchy":
-        rho = np.log1p(z)
-    elif loss == "arctan":
-        rho = np.arctan(z)
-    else:
-        raise ValueError(f"Unknown least-squares loss: {loss}")
-    return 0.5 * f_scale**2 * np.sum(rho)
 
 
 def _format_log_value(value, precision=4):
@@ -91,40 +71,82 @@ def _is_abund_parameter(name):
     return str(name).strip().casefold().startswith("abund")
 
 
+def _is_wavelength_parameter(name):
+    """True for the wavelength of a line, 'linelist n wlcent'."""
+    words = str(name).casefold().split()
+    return len(words) == 3 and words[0] == "linelist" and words[2] == "wlcent"
+
+
 def _get_abund_element(name):
     parts = str(name).strip().split()
-    if len(parts) < 2 or parts[0].casefold() != "abund":
+    if len(parts) != 2 or parts[0].casefold() != "abund":
         raise ValueError(f"Could not parse abundance parameter name {name!r}")
     return parts[1].capitalize()
 
 
-def _uses_metallicity_scaled_pattern(sme, element):
-    return sme.abund.elem_dict[element] >= 2 and sme.monh is not None
+# Abundances in the solver
+#
+# The value of the free parameter "abund X" is sme.abund.pattern[X], i.e. A(X)
+# without [M/H] (for H and He the two are the same). Starting values, bounds and
+# fitresults.values are on this scale. A derived abundance is given as A(X), the
+# abundance used in synthesis. The functions below are the only places in the
+# solver that read or write abundances, or convert between these scales.
 
 
 def _get_solve_parameter_value(sme, name):
-    """Return parameter value in the solver's internal scale.
-
-    Free abundances are handled in abundance-pattern scale for now, because the
-    existing ``SME_Structure.__setitem__`` abundance path writes into the
-    underlying pattern rather than the effective abundance after ``[M/H]``.
-    """
+    """Value of the free parameter, on the solver's scale."""
     if _is_abund_parameter(name):
-        element = _get_abund_element(name)
-        pattern = sme.abund.get_pattern(type="H=12", raw=True)
-        return pattern[sme.abund.elem_dict[element]]
+        return sme.abund.pattern[_get_abund_element(name)]
     return sme[name]
 
 
 def _set_solve_parameter_value(sme, name, value):
-    """Write parameter value using the solver's internal scale."""
-    sme[name] = value
+    """Set the free parameter from a value on the solver's scale."""
+    if _is_abund_parameter(name):
+        sme.abund.pattern[_get_abund_element(name)] = value
+    else:
+        sme[name] = value
 
 
-def _to_pattern_abundance_bound(sme, element, value):
-    if _uses_metallicity_scaled_pattern(sme, element):
-        return value - sme.monh
+def _get_derived_parameter_value(sme, name):
+    """Value of a derived parameter, as its callback returns it."""
+    if _is_abund_parameter(name):
+        return sme.abund.A[_get_abund_element(name)]
+    return sme[name]
+
+
+def _set_derived_parameter_value(sme, name, value):
+    """Set a derived parameter from the value its callback returned."""
+    if _is_abund_parameter(name):
+        # A(X); H and He are not shifted by [M/H]
+        sme.abund.A[_get_abund_element(name)] = value
+    else:
+        sme[name] = value
+
+
+def _abundance_value_from_xfe(sme, name, xfe):
+    """Value of the free parameter "abund X" at which [X/Fe] = xfe."""
+    element = _get_abund_element(name)
+    solar = Abund.solar().pattern
+    value = solar[element] + xfe
+    if element not in ("H", "Fe"):
+        value += sme.abund.pattern["Fe"] - solar["Fe"]
     return value
+
+
+def _abundances_used(sme, names):
+    """A(X) of the abundances among the parameters in names, as {element: A}."""
+    elements = [_get_abund_element(name) for name in names if _is_abund_parameter(name)]
+    return {element: float(sme.abund.A[element]) for element in elements}
+
+
+def _abundance_log_message(sme, name):
+    """The abundance behind a free "abund X" parameter, whose value excludes [M/H]"""
+    element = _get_abund_element(name)
+    message = f"{element} used in synthesis: A = {sme.abund.get_A(element):.4f}"
+    if sme.abund.elem_dict[element] >= 2:
+        message += f", [{element}/M] = {sme.abund.get_xm(element):+.4f}"
+    return message
 
 
 class VariableNumber(np.lib.mixins.NDArrayOperatorsMixin):
@@ -187,7 +209,11 @@ class SME_Solver:
         self._smelib_state_prepared = False
         self._latest_residual = None
         self._latest_jacobian = None
-        self._fit_cost = None
+        # Parameter vector that sme.synth, sme.cont, sme.vrad and sme.cscale belong to
+        self._synth_param = None
+        # The derived parameters and the model atmosphere of that synthesis
+        self._synth_derived = {}
+        self._synth_atmo = None
         self.restore = restore
         self.f_scale = 0.2
         # For displaying the progressbars
@@ -291,20 +317,7 @@ class SME_Solver:
         reuse_wavelength_grid = isJacobian
         radial_velocity_mode = "robust" if not isJacobian else "fast"
 
-        # change parameters
-        for name, value in zip(self.parameter_names, param):
-            if self.derived_param is not None:
-                if name in self.derived_param.keys():
-                    raise ValueError(f"fitting parameter {name} cannot be also in derived parameter.")
-            _set_solve_parameter_value(sme, name, value)
-        # change derived parameters
-        if self.derived_param is not None:
-            for name in self.derived_param.keys():
-                if _is_abund_parameter(name):
-                    abund_name = _get_abund_element(name)
-                    sme.abund[abund_name] = self.derived_param[name](sme) - sme.monh
-                else:
-                    sme[name] = self.derived_param[name](sme)
+        self._apply_parameters(sme, param)
 
         synth_values = [
             f"{name}={_format_log_value(value)}"
@@ -312,11 +325,7 @@ class SME_Solver:
         ]
         if self.derived_param is not None:
             for name in self.derived_param.keys():
-                if _is_abund_parameter(name):
-                    abund_name = _get_abund_element(name)
-                    derived_value = sme.abund[abund_name] + sme.monh
-                else:
-                    derived_value = sme[name]
+                derived_value = _get_derived_parameter_value(sme, name)
                 synth_values.append(f"{name}(derived)={_format_log_value(derived_value)}")
         logger.info(
             "Synthesizing %s with values %s",
@@ -361,6 +370,14 @@ class SME_Solver:
         else:
             if self._prepare_abundance_synthesis:
                 self._smelib_state_prepared = True
+            if update:
+                self._synth_param = np.array(param, dtype=float)
+                self._synth_derived = self._get_derived_values(sme)
+                # a copy: setting [M/H] later changes the atmosphere in place.
+                # The source of a "routine" atmosphere is the user's code,
+                # which is kept as it is.
+                source = sme.atmo.source
+                self._synth_atmo = deepcopy(sme.atmo, {id(source): source})
 
         segments = Synthesizer.check_segments(sme, segments)
 
@@ -399,6 +416,28 @@ class SME_Solver:
             self.backup(sme)
 
         return resid
+
+    def _apply_parameters(self, sme, param):
+        """Set the free parameters to param, and the derived parameters from them."""
+        derived = self.derived_param or {}
+        for name, value in zip(self.parameter_names, param):
+            if name in derived:
+                raise ValueError(f"fitting parameter {name} cannot be also in derived parameter.")
+            _set_solve_parameter_value(sme, name, value)
+        for name, function in derived.items():
+            _set_derived_parameter_value(sme, name, function(sme))
+
+    def _get_derived_values(self, sme):
+        """The current values of the derived parameters, on the solver's scale."""
+        return {
+            name: deepcopy(_get_solve_parameter_value(sme, name))
+            for name in self.derived_param or {}
+        }
+
+    def _set_derived_values(self, sme, values):
+        """Put back values from _get_derived_values."""
+        for name, value in values.items():
+            _set_solve_parameter_value(sme, name, value)
 
     def _jacobian(
         self,
@@ -547,7 +586,6 @@ class SME_Solver:
         # bounds.update({"abund %s" % el: [-10, 11] for el in abund_elem})
 
         result = np.array([[-np.inf, np.inf]] * self.nparam)
-        solar = Abund.solar()
         for i, name in enumerate(self.parameter_names):
             if name[:5].lower() == "abund":
                 element = name[5:].strip().capitalize()
@@ -555,12 +593,9 @@ class SME_Solver:
                     fname = sme.nlte.grids[element]
                     fname = self.lfs_nlte.get(fname)
                     grid = DirectAccessFile(fname)
-                    available = grid["abund"]
-                    xmin, xmax = available.min(), available.max()
-                    xmin += solar[element]
-                    xmax += solar[element]
-                    xmin = _to_pattern_abundance_bound(sme, element, xmin)
-                    xmax = _to_pattern_abundance_bound(sme, element, xmax)
+                    available = grid["abund"]  # [X/Fe]
+                    xmin = _abundance_value_from_xfe(sme, name, available.min())
+                    xmax = _abundance_value_from_xfe(sme, name, available.max())
                     if xmin == xmax:
                         xmin -= 1
                         xmax += 1
@@ -625,6 +660,9 @@ class SME_Solver:
                 step_sizes += [steps[param]]
             elif param.startswith("Abund"):
                 step_sizes += [0.01]
+            elif _is_wavelength_parameter(param):
+                # in A; the step has to be small compared with the line width
+                step_sizes += [0.001]
             elif param.startswith("linelist"):
                 if "excit" in param:
                     step_sizes += [0.001]
@@ -715,6 +753,9 @@ class SME_Solver:
         popt = result.x
         sme.fitresults.values = popt
         sme.fitresults.parameters = self.parameter_names
+        sme.fitresults.abundances = _abundances_used(
+            sme, [*self.parameter_names, *(self.derived_param or {})]
+        )
 
         # Determine the covariance
         # hessian == fisher information matrix
@@ -726,12 +767,9 @@ class SME_Solver:
         sme.fitresults.covariance = covar
         sme.fitresults.gradient = result.grad
         sme.fitresults.derivative = result.jac
-        final_synth = sme.synth[segments]
-        if sme.telluric is not None:
-            final_synth = final_synth * sme.telluric[segments]
-        sme.fitresults.residuals = (
-            (sme.spec[segments] - final_synth) / sme.uncs[segments]
-        )[sme.mask_line[segments]]
+        # result.fun holds (synth * telluric - spec) / uncs at result.x, the
+        # quantity that least_squares minimised
+        sme.fitresults.residuals = -np.asarray(result.fun).ravel()
         sme.fitresults.chisq = np.sum(sme.fitresults.residuals ** 2) / (
             result.fun.size - len(self.parameter_names)
         )
@@ -847,67 +885,6 @@ class SME_Solver:
                     f"expected length {nw}, got {nf}."
                 )
 
-    def _get_grid_geometries(self, sme):
-        """Inspect this source's actual contents, not its name or header."""
-        interpolator = self.synthesizer.atmosphere_interpolator
-        if interpolator is None:
-            interpolator = AtmosphereInterpolator(lfs_atmo=self.synthesizer.lfs_atmo)
-            self.synthesizer.atmosphere_interpolator = interpolator
-        return interpolator.load_grid(sme.atmo.source).geometry_types
-
-    def _solve_geometry_regions(self, sme, bounds, **kwargs):
-        """Fit disjoint gravity regions and return only the better candidate."""
-        gravity_index = list(self.parameter_names).index("logg")
-        best, failures = None, []
-        filename, restore = self.filename, self.restore
-        # A strict comparison keeps the first (SPH-side) candidate on exact ties.
-        for region in ("SPH", "PP"):
-            region_bounds = np.array(bounds, dtype=float, copy=True)
-            if region == "SPH":
-                region_bounds[1, gravity_index] = np.nextafter(3.5, -np.inf)
-            else:
-                region_bounds[0, gravity_index] = 3.5
-            candidate = copy(self)
-            candidate.filename, candidate.restore = None, False
-            candidate.iteration = 0
-            candidate._latest_residual = candidate._latest_jacobian = None
-            candidate._fit_cost = None
-            candidate._smelib_state_prepared = False
-            candidate.progressbar = candidate.progressbar_jacobian = None
-            # Keep the configured backend, but isolate mutable Python caches.
-            candidate.synthesizer = copy(self.synthesizer)
-            candidate.synthesizer.wint = {}
-            candidate.synthesizer.known_sme = None
-            candidate.synthesizer.atmosphere_interpolator = None
-            try:
-                result = candidate.solve(deepcopy(sme), bounds=region_bounds, **kwargs)
-                if candidate._fit_cost is None or not np.isfinite(candidate._fit_cost):
-                    raise ValueError("non-finite final objective")
-            except Exception as error:
-                failures.append(f"{region}: {error}")
-                logger.warning("Automatic geometry %s-region fit failed: %s", region, error)
-            else:
-                if best is None or candidate._fit_cost < best[0]._fit_cost:
-                    best = candidate, result
-            finally:
-                for bar in (candidate.progressbar, candidate.progressbar_jacobian):
-                    if bar is not None:
-                        bar.close()
-        if best is None:
-            raise RuntimeError("Automatic geometry fitting failed in both regions: " + "; ".join(failures))
-        winner, result = best
-        self.__dict__.update(winner.__dict__)
-        self.filename, self.restore = filename, restore
-        # Keep the caller's SME object, including all selected spectra/metadata.
-        sme.__dict__.clear()
-        sme.__dict__.update(result.__dict__)
-        self.synthesizer.known_sme = sme
-        self._smelib_state_prepared = False
-        logger.info("Selected automatic geometry fit at logg=%.8f, objective=%.8g", sme.logg, self._fit_cost)
-        if filename is not None:
-            sme.save(filename)
-        return sme
-
     @serialized_smelib_session
     def solve(
         self,
@@ -974,7 +951,7 @@ class SME_Solver:
                 with open(fname) as f:
                     data = json.load(f)
                 for fp in param_names:
-                    sme[fp] = data[fp]
+                    _set_solve_parameter_value(sme, fp, data[fp])
                 logger.warning(f"Restoring existing backup data from {fname}")
             except:
                 pass
@@ -1050,7 +1027,9 @@ class SME_Solver:
 
         # Get constant data from sme structure
         for seg in segments:
-            sme.mask[seg, sme.uncs[seg] == 0] = MASK_VALUES.BAD
+            # Same pixels as the synthesis rejects, before the fit counts them
+            bad = (sme.uncs[seg] == 0) | ~np.isfinite(sme.spec[seg])
+            sme.mask[seg, bad] = MASK_VALUES.BAD
         mask = sme.mask_line[segments]
         spec = sme.spec[segments][mask]
         uncs = sme.uncs[segments][mask]
@@ -1083,31 +1062,13 @@ class SME_Solver:
         # dll.SetLibraryPath()
         # _ = dll.InputLineList(sme.linelist)
 
+        # least_squares stops when a step is below xtol times the size of the
+        # parameters. For a wavelength of 5500 A the default 1e-6 is 5.5 mA.
+        xtol = sme.accxt
+        if any(_is_wavelength_parameter(name) for name in self.parameter_names):
+            xtol = min(xtol, 1e-8)
+
         # Do the heavy lifting
-        if (
-            sme.atmo.method == "grid"
-            and sme.atmo.geom_request is None
-            and "logg" in self.parameter_names
-        ):
-            gravity_index = list(self.parameter_names).index("logg")
-            if (
-                bounds[0][gravity_index] < 3.5 < bounds[1][gravity_index]
-                and len(self._get_grid_geometries(sme)) > 1
-            ):
-                return self._solve_geometry_regions(
-                    sme,
-                    bounds,
-                    param_names=self.parameter_names,
-                    segments=segments,
-                    step_sizes=step_sizes,
-                    derived_param=self.derived_param,
-                    linelist_mode=linelist_mode,
-                    smelib_lineinfo_mode=smelib_lineinfo_mode,
-                    line_precompute_database=line_precompute_database,
-                    cdr_create=cdr_create,
-                    keep_line_opacity=keep_line_opacity,
-                    vbroad_expend_ratio=vbroad_expend_ratio,
-                )
         if self.nparam > 0:
             self.progressbar = tqdm(
                 desc="Iteration", total=0, disable=not util.show_progress_bars
@@ -1115,6 +1076,20 @@ class SME_Solver:
             self.progressbar_jacobian = tqdm(
                 desc="Jacobian", total=len(p0), disable=not util.show_progress_bars
             )
+            residual_kwargs = {
+                "bounds": bounds,
+                "segments": segments,
+                "step_sizes": step_sizes,
+                "method": sme.leastsquares_jac,
+                "linelist_mode": linelist_mode,
+                "smelib_lineinfo_mode": smelib_lineinfo_mode,
+                "line_precompute_database": line_precompute_database,
+                "cdr_database": cdr_database,
+                "cdr_create": cdr_create,
+                "keep_line_opacity": keep_line_opacity,
+                "vbroad_expend_ratio": vbroad_expend_ratio,
+            }
+            self._synth_param = None
             with print_to_log():
                 res = least_squares(
                     self._residuals,
@@ -1127,24 +1102,12 @@ class SME_Solver:
                     x_scale=sme.leastsquares_xscale,
                     # These control the tolerance, for early termination
                     # since each iteration is quite expensive
-                    xtol=sme.accxt,
+                    xtol=xtol,
                     ftol=sme.accft,
                     gtol=sme.accgt,
                     verbose=2,
                     args=(sme, spec, uncs, mask),
-                    kwargs={
-                        "bounds": bounds,
-                        "segments": segments,
-                        "step_sizes": step_sizes,
-                        "method": sme.leastsquares_jac,
-                        "linelist_mode": linelist_mode,
-                        "smelib_lineinfo_mode": smelib_lineinfo_mode,
-                        "line_precompute_database": line_precompute_database,
-                        "cdr_database": cdr_database,
-                        "cdr_create": cdr_create,
-                        "keep_line_opacity": keep_line_opacity,
-                        "vbroad_expend_ratio": vbroad_expend_ratio,
-                    },
+                    kwargs=residual_kwargs,
                 )
                 # The jacobian is altered by the loss function
                 # This lets us keep the original for our uncertainty estimate
@@ -1154,35 +1117,30 @@ class SME_Solver:
             self.progressbar_jacobian.close()
             for i, name in enumerate(self.parameter_names):
                 _set_solve_parameter_value(sme, name, res.x[i])
-            if sme.atmo.method == "grid" and sme.atmo.geom_request is None:
-                # Trial residuals/Jacobian calls can finish on the other side
-                # of the geometry threshold. Return a model and spectrum at
-                # the accepted parameters, rather than the last trial state.
-                if self.derived_param is not None:
-                    for name, derive in self.derived_param.items():
-                        value = derive(sme)
-                        if _is_abund_parameter(name):
-                            sme.abund[_get_abund_element(name)] = value - sme.monh
-                        else:
-                            sme[name] = value
-                sme = self.synthesizer.synthesize_spectrum(
-                    sme,
-                    segments=segments,
-                    linelist_mode=linelist_mode,
-                    smelib_lineinfo_mode=smelib_lineinfo_mode,
-                    line_precompute_database=line_precompute_database,
-                    cdr_database=cdr_database,
-                    cdr_create=cdr_create,
-                    keep_line_opacity=False,
-                    vbroad_expend_ratio=vbroad_expend_ratio,
+            if self._synth_param is None or not np.array_equal(
+                self._synth_param, res.x
+            ):
+                # least_squares can stop on a trial step that it then rejects,
+                # and returns the previous point. sme.synth, sme.cont, sme.vrad
+                # and sme.cscale belong to the rejected trial, so synthesise
+                # once more at the returned parameters.
+                iteration = self.iteration
+                residuals = self._residuals(
+                    res.x, sme, spec, uncs, mask, **residual_kwargs
                 )
-                final_synth = sme.synth[segments][mask]
-                if sme.telluric is not None:
-                    final_synth = final_synth * sme.telluric[segments][mask]
-                final_residuals = ((final_synth - spec) / uncs).ravel()
-                self._fit_cost = _least_squares_cost(
-                    final_residuals, sme.leastsquares_loss, self.f_scale
-                )
+                self.iteration = iteration
+                if sme.cscale_type == "mcmc":
+                    # The MCMC continuum differs every time, so report the
+                    # residuals of the spectrum that is returned
+                    res.fun = residuals
+            else:
+                # The last call may have been a step of the Jacobian, which
+                # leaves its derived parameters and its atmosphere behind. Put
+                # back those of the returned spectrum; calling the functions
+                # again could give other values, if they read the model
+                # atmosphere for example.
+                self._set_derived_values(sme, self._synth_derived)
+                sme.atmo = self._synth_atmo
             sme = self.update_fitresults(sme, res, segments)
             logger.debug("Reduced chi square: %.3f", sme.fitresults.chisq)
             try:
@@ -1203,6 +1161,8 @@ class SME_Solver:
                             _format_log_value(value),
                             _format_log_value(unc),
                         )
+                    if _is_abund_parameter(name):
+                        logger.info("      %s", _abundance_log_message(sme, name))
                 logger.info(
                     "Final %s %s +- %s",
                     "vrad".ljust(10),

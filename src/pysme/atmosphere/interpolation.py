@@ -12,7 +12,7 @@ from scipy.spatial import KDTree
 
 from ..abund import Abund
 from ..large_file_storage import setup_atmo
-from .atmosphere import Atmosphere as Atmo
+from .atmosphere import Atmosphere as Atmo, grid_record_abund
 from .atmosphere import AtmosphereError, AtmosphereGrid
 from .savfile import SavFile
 
@@ -73,6 +73,7 @@ class RbfGrid:
         self.scaled_axis_values = None  # sorted unique values of scaled_coords
         self.selection_points = None  # grid-index coordinates, for choosing neighbors
         self.grid_index_set = None  # grid points as tuples of axis_values indices
+        self.grid_point_at = None  # axis_values indices -> grid point
         self.grid_rows = None  # sav_grid row of each grid point
         self.gridpoints = None
         # Set by initialize_tags()
@@ -80,6 +81,8 @@ class RbfGrid:
         self.stags = None
         # Set by initialize_depth()
         self.depthpoints = None
+        # Set by initialize_height_anchor(), for "SPH" only
+        self.height_anchor = None  # depth index height is rebuilt from
         # Set by read_in_grid(): all interpolated values, one row per grid point
         self.array_for_interpol = None
         # Search tree over selection_points, for finding the neighbors of a query
@@ -123,13 +126,16 @@ class RbfGrid:
         self.initialize_gridpoints(sav_grid)
         self.vtags, self.stags = self.initialize_tags(sav_grid, geometry)
         self.depthpoints = self.initialize_depth(sav_grid)
+        if "height" in self.vtags:
+            self.height_anchor = self.initialize_height_anchor(sav_grid)
         self.read_in_grid(sav_grid)
 
     def find_invalid_models(self):
         """
         Find models with non-finite values after the log transform, i.e.
-        non-positive or NaN values in the grid. Abundances are not checked,
-        since NaN there marks elements the grid doesn't track.
+        non-positive or NaN values in the grid, or a height that doesn't
+        decrease with depth. Abundances are not checked, since NaN there marks
+        elements the grid doesn't track.
 
         Returns
         -------
@@ -147,9 +153,19 @@ class RbfGrid:
                 if col < n_vector_cols:
                     vtag = self.vtags[col // self.depthpoints]
                     depth = col % self.depthpoints
-                    value = atmo[vtag][depth]
-                    if vtag == "height":
-                        vtag, value = "height+radius", value + atmo["radius"]
+                    if vtag == "height" and depth < self.depthpoints - 1:
+                        upper, lower = atmo["height"][depth : depth + 2]
+                        entries.append(
+                            f"height not decreasing from depth point {depth} to "
+                            f"{depth + 1} ({upper:.3g} to {lower:.3g})"
+                        )
+                        continue
+                    if vtag == "height":  # last column: at height_anchor
+                        depth = self.height_anchor
+                        vtag = "height+radius"
+                        value = atmo["height"][depth] + atmo["radius"]
+                    else:
+                        value = atmo[vtag][depth]
                     entries.append(f"{vtag}={value:.3g} at depth point {depth}")
                 else:
                     stag = self.stags[col - n_vector_cols]
@@ -184,12 +200,13 @@ class RbfGrid:
         """
         return np.round(np.asarray(points, dtype=float) * self.axis_scales, 3)
 
-    def missing_cell_corners(self, point):
+    def missing_cell_corners(self, point, edge_pair=False):
         """
         Find the grid cell around a point (in _AXES order) and its corners that
         are missing from the grid. Per axis the cell spans the grid values just
         below and above the point, or the one value it is on; outside the grid
-        it is the edge value.
+        it is the edge value, or with edge_pair the last two values, from which
+        the corner method extrapolates.
 
         Returns
         -------
@@ -202,6 +219,13 @@ class RbfGrid:
         """
         cell = []
         for value, values in zip(self.to_scaled(point), self.scaled_axis_values):
+            n = len(values)
+            if edge_pair and n > 1 and value < values[0]:
+                cell.append((0, 1))
+                continue
+            if edge_pair and n > 1 and value > values[-1]:
+                cell.append((n - 2, n - 1))
+                continue
             value = min(max(value, values[0]), values[-1])
             i = int(np.searchsorted(values, value))  # first i with values[i] >= value
             cell.append((i,) if values[i] == value else (i - 1, i))
@@ -209,6 +233,33 @@ class RbfGrid:
         corners = list(itertools.product(*cell))
         missing = [corner for corner in corners if corner not in self.grid_index_set]
         return cell, missing, len(corners)
+
+    def cell_models(self, point):
+        """
+        sav_grid rows of the models at the corners of the grid cell around a
+        point (in _AXES order), see missing_cell_corners. Outside the grid the
+        cell is the last two values, as in the corner method. Missing corners
+        are left out.
+        """
+        cell, _, _ = self.missing_cell_corners(point, edge_pair=True)
+        points = [
+            self.grid_point_at[corner]
+            for corner in itertools.product(*cell)
+            if corner in self.grid_point_at
+        ]
+        return self.grid_rows[points]
+
+    def contains(self, point):
+        """Whether a point (in _AXES order) is inside the grid range on every axis."""
+        return all(
+            values[0] <= value <= values[-1]
+            for value, values in zip(self.to_scaled(point), self.scaled_axis_values)
+        )
+
+    def clamp(self, point):
+        """Move a point (in _AXES order) onto the grid range on every axis."""
+        lower, upper = np.transpose(self.bounds)
+        return tuple(np.clip(np.asarray(point, dtype=float), lower, upper))
 
     def report_incomplete_cell(self, point):
         """
@@ -325,11 +376,36 @@ class RbfGrid:
         return rbf(self.to_fit_space(self.to_scaled(point))[np.newaxis])[0]
 
     def to_interp_space_vector(self, vtag, values, atmo):
-        """Map a vector field to log10; height is combined with radius first."""
-        values = np.asarray(values)
+        """
+        Map a vector field to log10. Height is mapped to the log10 of its
+        depth steps, followed by log10(height + radius) at height_anchor; see
+        height_from_interp_space.
+        """
+        values = np.asarray(values, dtype=float)
         if vtag == "height":
-            return np.log10(values + atmo["radius"])
+            steps = values[:-1] - values[1:]
+            anchor = values[self.height_anchor] + atmo["radius"]
+            return np.append(np.log10(steps), np.log10(anchor))
         return np.log10(values)
+
+    def height_from_interp_space(self, values, radius):
+        """
+        Rebuild height from its interpolated depth steps, outward from its
+        value at height_anchor. The fit can give a model negative weight, so a
+        directly interpolated height can rise with depth; every rebuilt step
+        is positive, so the height always decreases.
+
+        The value at height_anchor is fit as log10(height + radius) and
+        recovered with the interpolated radius. Where all models have height
+        0 there, as in MARCS, this gives exactly 0.
+        """
+        steps = 10.0 ** np.asarray(values[:-1])
+        k = self.height_anchor
+        height = np.empty(self.depthpoints)
+        height[k] = 10.0 ** values[-1] - radius
+        height[k + 1 :] = height[k] - np.cumsum(steps[k:])
+        height[:k] = height[k] + np.cumsum(steps[:k][::-1])[::-1]
+        return height
 
     def to_interp_space_scalar(self, stag, value):
         """Map a scalar field for interpolation (log10 for radius only)."""
@@ -396,7 +472,10 @@ class RbfGrid:
                 for j, values in enumerate(self.scaled_axis_values)
             ]
         )
-        self.grid_index_set = set(map(tuple, grid_indices.tolist()))
+        self.grid_point_at = {
+            index: i for i, index in enumerate(map(tuple, grid_indices.tolist()))
+        }
+        self.grid_index_set = set(self.grid_point_at)
 
     def initialize_tags(self, sav_grid, geometry):
         """
@@ -418,7 +497,7 @@ class RbfGrid:
         if "rhox" in relevant_atmo.dtype.names:
             vtags += ["rhox"]
         if "height" in relevant_atmo.dtype.names and geometry == "SPH":
-            vtags += ["height"]  # interpolated as height+radius
+            vtags += ["height"]  # interpolated as its depth steps
 
         stags = ["teff", "logg", "monh", "vturb", "lonh"]
         if "radius" in relevant_atmo.dtype.names and geometry == "SPH":
@@ -443,12 +522,26 @@ class RbfGrid:
             return len(temp_notnan)
         return np.min(temp)
 
+    def initialize_height_anchor(self, sav_grid):
+        """
+        Depth index where the heights of all models are closest to 0 (where
+        their largest absolute value is smallest). In MARCS models height is
+        0 at tau_Ross = 1, the same depth index in every model. Other grids
+        may have no common zero; the height there is then fit like any other
+        value, as log10(height + radius).
+        """
+        heights = np.asarray(sav_grid["height"], dtype=float)
+        heights = heights[self.grid_rows, : self.depthpoints]
+        with np.errstate(invalid="ignore"):
+            spread = np.nanmax(np.abs(heights), axis=0)
+        return int(np.nanargmin(spread))
+
     def read_in_grid(self, sav_grid):
         """
         Fill array_for_interpol with one row per grid point: all vector fields,
-        then the scalars, then the realized H=12 abundance pattern (already
-        logarithmic). Fitting the realized pattern with the same weights keeps it
-        consistent with the interpolated monh.
+        then the scalars, then the H=12 abundance pattern (already logarithmic,
+        without [M/H]). The pattern and monh are fit with the same weights, so
+        A(X) = pattern + monh stays consistent with the interpolated monh.
         """
         self.n_abund = sav_grid["abund"].shape[-1]
         n_vector_cols = len(self.vtags) * self.depthpoints
@@ -468,13 +561,13 @@ class RbfGrid:
                     self.array_for_interpol[i, n_vector_cols + s] = (
                         self.to_interp_space_scalar(stag, atmo[stag])
                     )
-                abund = self._realized_abund_h12(atmo)
+                abund = self._abund_pattern_h12(atmo)
                 self.array_for_interpol[i, abund_offset:] = abund
 
-    def _realized_abund_h12(self, relevant_atmo):
+    def _abund_pattern_h12(self, relevant_atmo):
         """
-        Realized (metallicity included) H=12 abundance pattern of a grid model.
-        Abund._pattern already holds it (checked on MARCS grids).
+        H=12 abundance pattern of a grid model, without [M/H]. Since 1.3.0 the
+        grid record's Abund holds it (see grid_record_abund).
         """
         return np.array(relevant_atmo["abund"]._pattern, dtype=float, copy=True)
 
@@ -490,22 +583,11 @@ class AtmosphereInterpolator:
 
         self.source = None
         self.atmo_grid = None
-        self.rbf_grid = None
-        self.rbf_grid_key = None
+        # RbfGrids by model subset ("SPH", "PP" or "ALL"), built from
+        # rbf_source_grid on first use
+        self.rbf_source_grid = None
+        self.rbf_grids = {}
         self.verbose = verbose
-
-    def load_grid(self, source):
-        """Load/cache a source without selecting geometry or interpolating."""
-        if isinstance(source, AtmosphereGrid):
-            self.atmo_grid = source
-            self.source = source.source
-        elif self.atmo_grid is None or self.source != source:
-            atmo_file = self.lfs_atmo.get(source)
-            self.source = source
-            self.atmo_grid = SavFile(
-                atmo_file, source=source, lfs=self.lfs_atmo
-            )
-        return self.atmo_grid
 
     def interp_atmo_grid(
         self, atmo_grid, teff, logg, monh, interpolation_policy="allow"
@@ -540,7 +622,17 @@ class AtmosphereInterpolator:
             interpolated atmosphere data
         """
 
-        self.load_grid(atmo_grid)
+        # Internal parameters.
+        if not isinstance(atmo_grid, AtmosphereGrid):
+            if self.atmo_grid is None or self.source != atmo_grid:
+                atmo_file = self.lfs_atmo.get(atmo_grid)
+                self.source = atmo_grid
+                self.atmo_grid = SavFile(
+                    atmo_file, source=self.source, lfs=self.lfs_atmo
+                )
+        else:
+            self.atmo_grid = atmo_grid
+            self.source = atmo_grid.source
 
         if self.geom is not None:
             if self.geom == "PP":
@@ -557,20 +649,15 @@ class AtmosphereInterpolator:
         interp = self.determine_interpolation_scale(self.interp, atmo_grid)
 
         if interp == "RBF":
-            # The RbfGrid is cached until the grid source or geometry changes
-            rbf_key = (self.source, self.geom)
-            if not isinstance(self.rbf_grid, RbfGrid) or self.rbf_grid_key != rbf_key:
-                self.rbf_grid = RbfGrid(atmo_grid, self.geom)
-                self.rbf_grid_key = rbf_key
-            atmo = self.interpolate_RBF(
-                teff, logg, monh, self.rbf_grid, interpolation_policy
-            )
-            if self.geom == "SPH":
-                geom = "SPH"
-                radius = atmo.radius
+            if self.geom is None:
+                geom = self.rbf_auto_geometry(teff, logg, monh)
+                subset = "SPH" if geom == "SPH" else "ALL"
             else:
-                geom = "PP"
-                radius = None
+                geom = subset = self.geom
+            atmo = self.interpolate_RBF(
+                teff, logg, monh, self.rbf_grid(subset), interpolation_policy
+            )
+            radius = atmo.radius if geom == "SPH" else None
         else:
             # Find the corner models bracketing the given values
             icor = self.find_corner_models(teff, logg, monh, atmo_grid)
@@ -580,16 +667,8 @@ class AtmosphereInterpolator:
                 teff, logg, monh, icor, atmo_grid, interp=interp
             )
 
+            # TODO: Or should we only consider spherical models for interpolation of spherical modesl are requested?
             geom, radius = self.spherical_model_correction(atmo_grid, icor, logg)
-            # Only mixed sources use the transfer threshold. A single-geometry
-            # source retains its own geometry even outside the usual gravity range.
-            if (
-                self.geom is None
-                and len(self.atmo_grid.geometry_types) > 1
-                and logg >= 3.5
-            ):
-                geom = "PP"
-                radius = None
 
         # Create ATMO.GEOM, if necessary, and set value.
         if self.geom is not None and self.geom != geom:
@@ -608,7 +687,8 @@ class AtmosphereInterpolator:
         # Add standard ATMO input fields, if they are missing from ATMO_IN.
         atmo.depth = depth
         atmo.interp = interp
-        atmo._set_resolved_geometry(geom, self.geom)
+        atmo.geom = geom
+        atmo.geom_auto = self.geom is None
         if radius is not None:
             atmo.radius = radius
         atmo.source = self.source
@@ -621,6 +701,54 @@ class AtmosphereInterpolator:
         atmo.interpolation_monh = float(monh)
 
         return atmo
+
+    def rbf_grid(self, subset):
+        """
+        RbfGrid of the spherical ("SPH"), plane-parallel ("PP") or all ("ALL")
+        models of self.atmo_grid. Built on first use and cached until the grid
+        object changes; a source name can be shared by different grids.
+        height and radius are interpolated for "SPH" only.
+        """
+        if self.rbf_source_grid is not self.atmo_grid:
+            self.rbf_source_grid = self.atmo_grid
+            self.rbf_grids = {}
+        if subset not in self.rbf_grids:
+            grid = self.atmo_grid
+            if subset == "SPH":
+                grid = grid[grid.radius > 1]
+            elif subset == "PP":
+                grid = grid[grid.radius <= 1]
+            geometry = "SPH" if subset == "SPH" else "PP"
+            self.rbf_grids[subset] = RbfGrid(grid, geometry)
+        return self.rbf_grids[subset]
+
+    def rbf_auto_geometry(self, teff, logg, monh):
+        """
+        Geometry of an RBF interpolation with geom=None (#44): spherical if all
+        models used are spherical, otherwise plane-parallel.
+
+        For RBF the models of the grid cell around the query decide, as in the
+        corner method. If all of them are spherical, only spherical models are
+        used, so the rule holds for every model of the fit. Missing models are
+        ignored; if the whole cell is missing, the models of the fit decide.
+        Outside the grid the cell is the last two grid values, from which the
+        corner method extrapolates. On every axis where the full grid covers
+        the query, the spherical models must cover it too, so they are never
+        extrapolated where the full grid would interpolate.
+
+        Returns
+        -------
+        geom : {"SPH", "PP"}
+        """
+        full = self.rbf_grid("ALL")
+        point = full.query_vector(teff=teff, logg=logg, monh=monh)
+        rows = full.cell_models(point)
+        if len(rows) == 0:
+            rows = full.grid_rows[full.neighbor_indices(point)]
+        if np.all(np.asarray(full.sav_grid["radius"])[rows] > 1):
+            if self.rbf_grid("SPH").contains(full.clamp(point)):
+                return "SPH"
+        return "PP"
 
     def interpolate_RBF(self, teff, logg, monh, rbf_grid, interpolation_policy="allow"):
         """
@@ -657,11 +785,10 @@ class AtmosphereInterpolator:
         atmo = Atmo(interp="rhox")  # empty structure to fill
         target_vector = rbf_grid.interpolate(query)
 
-        def from_interp_space_vector(vtag, values, atmo):
-            values = np.asarray(values)
+        def from_interp_space_vector(vtag, values):
             if vtag == "height":
-                return 10.0 ** (values) - atmo["radius"]  # separate height and radius
-            return 10.0 ** values
+                return rbf_grid.height_from_interp_space(values, radius)
+            return 10.0 ** np.asarray(values)
 
         def from_interp_space_scalar(stag, value):
             if stag == "radius":
@@ -670,12 +797,15 @@ class AtmosphereInterpolator:
 
         ndep = rbf_grid.depthpoints
         n_vector_cols = len(rbf_grid.vtags) * ndep
+        radius = None  # interpolated radius at full precision, for height
         for s, stag in enumerate(rbf_grid.stags):
-            value = target_vector[n_vector_cols + s]
-            atmo[stag] = from_interp_space_scalar(stag, value)
+            value = from_interp_space_scalar(stag, target_vector[n_vector_cols + s])
+            atmo[stag] = value
+            if stag == "radius":
+                radius = value
         for n, vtag in enumerate(rbf_grid.vtags):
             values = target_vector[n * ndep : (n + 1) * ndep]
-            atmo[vtag] = from_interp_space_vector(vtag, values, atmo)
+            atmo[vtag] = from_interp_space_vector(vtag, values)
 
         # opflag and wlstd are not physical structure, so they are copied from the
         # nearest model, as in the corner-model interpolation
@@ -688,7 +818,7 @@ class AtmosphereInterpolator:
 
         # The abundance pattern is part of the fit (see RbfGrid.read_in_grid).
         # Replacing atmo.abund would reset atmo.monh, so the interpolated monh is
-        # carried over; the pattern is already realized, so it isn't applied twice.
+        # carried over; the pattern excludes [M/H], so it isn't applied twice.
         abund_offset = n_vector_cols + len(rbf_grid.stags)
         interpolated_pattern = target_vector[abund_offset:]
         interpolated_monh = atmo.monh
@@ -825,10 +955,11 @@ class AtmosphereInterpolator:
             abund_format = getattr(
                 self.atmo_grid, "abund_format", _field(record, "abund_format", "sme")
             )
-            return Abund(
-                monh=_field(record, "monh", 0),
-                pattern=np.array(abund, dtype=float, copy=True),
-                type=abund_format,
+            return grid_record_abund(
+                abund,
+                _field(record, "monh", 0),
+                abund_format,
+                getattr(self.atmo_grid, "_solar_abund", lambda: None)(),
             )
 
         # Check which depth scales are available in both input atmospheres.

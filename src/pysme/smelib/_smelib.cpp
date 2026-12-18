@@ -35,13 +35,11 @@ static const char *legacy_model_input_capabilities =
 static void *lookup_optional_smelib_symbol(const char *name)
 {
 #ifdef _WIN32
-    HMODULE module = NULL;
-    LPCSTR address = reinterpret_cast<LPCSTR>(
-        reinterpret_cast<const void *>(&InputModel));
-    if (!GetModuleHandleExA(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            address, &module))
+    /* &InputModel is the address of an import stub inside this extension, so
+     * it does not identify the SME library: ask for the library, which is
+     * loaded because this extension links against it, by its name. */
+    HMODULE module = GetModuleHandleA("libsme-5.dll");
+    if (module == NULL)
         return NULL;
     return reinterpret_cast<void *>(GetProcAddress(module, name));
 #else
@@ -878,11 +876,11 @@ static PyObject *smelib_UpdateLineList(PyObject *self, PyObject *args)
     const int n = 4;
     const char *result = NULL;
     void *args_c[n];
-    short nlines;
+    int nlines;
     int nchar;
     double *linelist = NULL;
     IDL_STRING *species = NULL;
-    short *index = NULL;
+    int *index = NULL;
     PyObject *linelist_obj = NULL, *species_obj = NULL, *index_obj = NULL;
     PyArrayObject *linelist_array = NULL, *species_array = NULL, *index_array = NULL;
     char *species_data = NULL;
@@ -893,7 +891,7 @@ static PyObject *smelib_UpdateLineList(PyObject *self, PyObject *args)
     // Convert to Numpy arrays
     species_array = (PyArrayObject *)PyArray_FROM_OTF(species_obj, NPY_STRING, NPY_ARRAY_IN_ARRAY);
     linelist_array = (PyArrayObject *)PyArray_FROM_OTF(linelist_obj, NPY_DOUBLE, NPY_ARRAY_IN_ARRAY);
-    index_array = (PyArrayObject *)PyArray_FROM_OTF(index_obj, NPY_SHORT, NPY_ARRAY_IN_ARRAY);
+    index_array = (PyArrayObject *)PyArray_FROM_OTF(index_obj, NPY_INT, NPY_ARRAY_IN_ARRAY);
 
     if (species_array == NULL || linelist_array == NULL || index_array == NULL)
     {
@@ -941,7 +939,7 @@ static PyObject *smelib_UpdateLineList(PyObject *self, PyObject *args)
     // Get the pointers to pass to SMELIB
     linelist = (double *)PyArray_DATA(linelist_array);
     species_data = (char *)PyArray_DATA(species_array);
-    index = (short *)PyArray_DATA(index_array);
+    index = (int *)PyArray_DATA(index_array);
     species = (IDL_STRING *)malloc(nlines * sizeof(IDL_STRING));
 
     for (int i = 0; i < nlines; i++)
@@ -955,7 +953,7 @@ static PyObject *smelib_UpdateLineList(PyObject *self, PyObject *args)
     args_c[1] = species;
     args_c[2] = linelist;
     args_c[3] = index;
-    result = UpdateLineList(n, args_c);
+    result = UpdateLineList32(n, args_c);
 
     free(species);
     Py_XDECREF(species_array);
@@ -1202,6 +1200,16 @@ static char smelib_GetModelInputCapabilities_docstring[] =
 static PyObject *smelib_GetModelInputCapabilities(PyObject *self, PyObject *args)
 {
     return PyUnicode_FromString(model_input_capabilities());
+}
+
+static char smelib_GetContinuumScatteringCapabilities_docstring[] =
+    "Return the regimes supported by continuum-scattering mode 2";
+static PyObject *smelib_GetContinuumScatteringCapabilities(PyObject *self, PyObject *args)
+{
+    SME_ModelInputFunction function =
+        lookup_optional_model_input("GetContinuumScatteringCapabilities");
+    const char *result = function == NULL ? NULL : function(0, NULL);
+    return PyUnicode_FromString(result == NULL || result[0] == '\0' ? "LTE" : result);
 }
 
 static char smelib_InputModelEx_docstring[] =
@@ -2390,6 +2398,7 @@ static PyMethodDef module_methods[] = {
     {"SetAdaptiveTransferGridMode", smelib_SetAdaptiveTransferGridMode, METH_VARARGS, smelib_SetAdaptiveTransferGridMode_docstring},
     {"SelectStrongLinesByBins", smelib_SelectStrongLinesByBins, METH_VARARGS, smelib_SelectStrongLinesByBins_docstring},
     {"SetContinuumScatteringSourceMode", smelib_SetContinuumScatteringSourceMode, METH_VARARGS, smelib_SetContinuumScatteringSourceMode_docstring},
+    {"GetContinuumScatteringCapabilities", smelib_GetContinuumScatteringCapabilities, METH_NOARGS, smelib_GetContinuumScatteringCapabilities_docstring},
     {"SetContinuumOpacityGrid", smelib_SetContinuumOpacityGrid, METH_VARARGS, smelib_SetContinuumOpacityGrid_docstring},
     {"GetContinuumOpacityGridStats", smelib_GetContinuumOpacityGridStats, METH_NOARGS, smelib_GetContinuumOpacityGridStats_docstring},
     {"SetEosWarmStartMode", smelib_SetEosWarmStartMode, METH_VARARGS, smelib_SetEosWarmStartMode_docstring},

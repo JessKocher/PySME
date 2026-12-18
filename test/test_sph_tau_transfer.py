@@ -55,7 +55,8 @@ def _setup(dll, atmo, *, geom=None, depth=None, scattering=False):
     if depth is not None:
         model.depth = depth
     dll.SetLibraryPath()
-    # Earlier tests in the same process can leave strict line info mode set
+    # the setting is global in the library, and a high-level synthesis run earlier
+    # in the same process may have left the use of precomputed line info switched on
     dll.SetLineInfoMode(0)
     dll.InputLineList(_make_linelist())
     dll.InputModel(5750.0, 2.5 if model.geom == "SPH" else 4.5, 2.0, model)
@@ -221,6 +222,9 @@ def test_sph_tau_rejects_missing_reference_opacity():
     model.opflag = np.zeros(20, dtype=np.int16)
     dll = SME_DLL()
     dll.SetLibraryPath()
+    # the setting is global in the library, and a high-level synthesis run earlier
+    # in the same process may have left the use of precomputed line info switched on
+    dll.SetLineInfoMode(0)
     dll.InputLineList(_make_linelist())
     dll.InputModel(5750.0, 2.5, 2.0, model)
     dll.InputAbund(Abund(monh=0.0, pattern="Asplund2009"))
@@ -366,3 +370,50 @@ def test_sph_tau_transfer_is_finite_with_scattering(tau_atmosphere, scattering):
     result = _spectrum(dll)
     assert np.all(np.isfinite(result["intensity"]))
     assert np.all(np.isfinite(result["continuum"]))
+
+
+def test_spherical_tau_model_input_requires_new_line_preparation():
+    """InputModelEx replaces the model, so the line data must be prepared again."""
+    dll = SME_DLL()
+    atmo = _make_spherical(_make_base_atmosphere())
+    atmo.tau = np.geomspace(1e-6, 100.0, len(atmo.rhox))
+    model = _setup(dll, atmo, geom="SPH", depth="TAU")
+    _spectrum(dll)
+    wave = 5502.9931
+    assert np.isfinite(dll.GetLineOpacity(wave)[0]).all()
+    dll.InputModel(5750.0, 2.5, 2.0, model)
+    dll.Ionization(7)
+    dll.Opacity()
+    line, continuum = dll.GetLineOpacity(wave)[:2]
+    assert np.isnan(line).all()
+    assert np.isfinite(continuum).all()
+
+
+def _mode_difference(tau_atmosphere, geom, mode):
+    """Largest relative difference of the intensities between the RHOX and the TAU
+    version of the same atmosphere"""
+    base, tau_model, _ = tau_atmosphere
+    runs = {}
+    for depth, source in (("RHOX", base), ("TAU", tau_model)):
+        model = _make_spherical(source) if geom == "SPH" else source
+        dll = SME_DLL()
+        _setup(dll, model, geom=geom, depth=depth)
+        dll.SetContinuumScatteringSourceMode(mode)
+        dll.Opacity()
+        _, _, intensity, continuum = dll.Transf([1.0, 0.5, 0.2], accrt=0.05, accwi=0.05)
+        runs[depth] = (np.asarray(intensity).ravel(), np.asarray(continuum).ravel())
+    size = min(runs["RHOX"][0].size, runs["TAU"][0].size)
+    return max(
+        np.max(np.abs(runs["RHOX"][i][:size] / runs["TAU"][i][:size] - 1)) for i in (0, 1)
+    )
+
+
+@pytest.mark.parametrize("geom", ["PP", "SPH"])
+def test_line_inclusive_scattering_source_uses_the_reference_opacity(tau_atmosphere, geom):
+    # mode 2 divided the opacities by the reference opacity only for plane-parallel
+    # TAU models; in spherical TAU it left them undivided and the RHOX/TAU
+    # difference grew from 1.5e-2 to 2.4e-2 on this atmosphere
+    without = _mode_difference(tau_atmosphere, geom, 0)
+    with_scattering = _mode_difference(tau_atmosphere, geom, 2)
+
+    assert with_scattering <= 1.05 * without + 1e-9

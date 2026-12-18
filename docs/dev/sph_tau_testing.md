@@ -1,39 +1,17 @@
 # Testing SPH+TAU transfer
 
-This branch adds a native SMElib geometry/depth interface and Python dispatch
-for spherical optical-depth transfer. It starts from the automatic-geometry
-branch; default geometry remains PP. No geometry or depth default changes.
+SPH+TAU uses a native SMElib geometry/depth interface (`InputModelEx`) and
+Python dispatch for spherical optical-depth transfer. It is selected
+explicitly; no geometry or depth default changes.
 
 ## Build and use
 
-Use a separate checkout and environment, with Python 3.10--3.13 and the
-normal [source-build prerequisites](../getting_started/installation.md#from-github-source-latest)
-(C/C++ and Fortran compilers). The PySME build compiles and installs its
-pinned SMElib together with the extension and native data files:
+Use a PySME build whose bundled SMElib provides the interface, installed as
+described for [source builds](../getting_started/installation.md#from-github-source-latest):
 
 ```sh
-git clone --recurse-submodules --branch codex/sph-tau \
-  https://github.com/SpectroscopyMadeEasy/PySME.git PySME-sph-tau
-cd PySME-sph-tau
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install .
 python -c 'from pysme.sme_synth import SME_DLL; d = SME_DLL(); print(d.SMELibraryVersion()); print(d.GetModelInputCapabilities())'
 ```
-
-The submodule is pinned to SMElib commit
-`d33d858fd9c6d698dde8138ee3135eba17d41838`, the v6.13.25 candidate on its
-`develop` branch, which includes SPH+TAU. (The codex/sph-tau branch pinned
-`e7986d63e62e348964bb3cefd0729f58d31ba580` on SMElib's `codex/sph-tau` branch.)
-Do not use `git submodule update --remote`: the recorded commit is the
-tested pairing. Updating an existing checkout uses
-`git submodule update --init --recursive` instead.
-
-The first feature can be tested independently from PySME branch
-`codex/auto-atmosphere-geometry`, in another checkout and environment. That
-branch retains its old SMElib pin. This second branch contains both automatic
-geometry and SPH+TAU. Neither test branch requires a develop/master merge or
-a new public package release.
 
 The capabilities must include `SPH:TAU`. The Python extension resolves the new
 symbols optionally from its linked native library, so an older library can
@@ -44,12 +22,12 @@ this capability to a downloaded old native library.
 For a grid with optical depths and spherical heights:
 
 ```python
-sme.atmo.geom = "SPH"  # None also works with automatic geometry
+sme.atmo.geom = "SPH"
 sme.atmo.interp = "TAU"
 sme.atmo.depth = "TAU"
 ```
 
-See [atmosphere configuration](../concepts/atmosphere.md#spherical-transfer-on-optical-depth)
+See [atmosphere configuration](../concepts/atmosphere.md#spherical-rt-on-optical-depth)
 for coordinate conventions and the distinction between interpolation and
 transfer. This does not convert a Rosseland depth grid into a monochromatic
 one. The native ABI is documented in `smelib/docs/spherical_tau.md`.
@@ -61,7 +39,6 @@ From the repository root in the environment built above:
 ```sh
 python -m pip install 'pytest>=7.2,<9'
 python -m pytest -q test/test_sph_tau.py test/test_sph_tau_transfer.py \
-    test/test_atmosphere_geometry.py test/test_auto_geometry_solver.py \
     test/test_atmospheres.py test/test_synthesis.py test/test_smelib_thread_safety.py
 ```
 
@@ -106,7 +83,8 @@ JSON report with input and native-library hashes.
 
 ## Interpretation and limits
 
-For the 2026-10-27 local macOS arm64 build, the controlled test gave:
+For a local macOS arm64 build (2026-11-28, the same values as in the first
+tests on 2026-10-27), the controlled test gave:
 
 | Layers | Maximum intensity metric | Continuum error, source off | Continuum error, source on |
 | --- | --- | --- | --- |
@@ -116,12 +94,16 @@ For the 2026-10-27 local macOS arm64 build, the controlled test gave:
 | 192 | 0.0006920 | 0.0008253 | 0.003238 |
 | 288 | 0.0005565 | 0.0006676 | 0.001703 |
 
-An additional separate-process comparison used the original v6.13.20
-library and the new library, the same 111 wavelengths and four rays, and
-three historical modes with scattering-source mode off. Both intensity and
-continuum arrays were bitwise equal in all three modes. Loading the new
-extension against a copied old library reported only the three old
-capabilities and rejected SPH+TAU explicitly.
+With TAU not selected, a PySME build with this interface was also compared with
+the 1.3.0rc4 macOS arm64 wheel. Syntheses with several line-handling options,
+NLTE, an abundance fit and H-band cases were bitwise identical. On two
+spherical MARCS giants the spectra and continua were bitwise identical. The
+contribution functions of core rays are unchanged to round-off. For grazing
+rays (those that turn inside the atmosphere) they differ: the previous library
+gave nonzero values for layers below the turning point, the new one gives zero
+there and the same total above it (checked against a library built from the
+unchanged SMElib commit, Teff 4500 K, log g 0.5 and 2.0, [M/H] -0.75, 5170-5172 A,
+7 static and 15+15 dynamic rays; differences up to 8 % of the largest value).
 
 These checks validate the coordinate implementation and selected compatibility
 paths. They do not establish accuracy throughout MARCS parameter space,

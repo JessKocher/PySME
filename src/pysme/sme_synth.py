@@ -419,6 +419,20 @@ class SME_DLL:
                 ) from exc
             raise
 
+    def GetContinuumScatteringCapabilities(self):
+        """Return the regimes supported by native continuum-scattering mode 2."""
+        getter = getattr(_smelib, "GetContinuumScatteringCapabilities", None)
+        return "LTE" if getter is None else getter()
+
+    @property
+    def _nlte_departures_safe(self):
+        # All SME_DLL instances using this extension share its native state.
+        return getattr(_smelib, "_nlte_departures_safe", None)
+
+    @_nlte_departures_safe.setter
+    def _nlte_departures_safe(self, value):
+        _smelib._nlte_departures_safe = value
+
     def SetContinuumOpacityGrid(
         self, mode="exact", base_step=1.0, rtol=1e-3, min_step=1e-3
     ):
@@ -647,14 +661,16 @@ class SME_DLL:
         index : array(int) of size (nlines,)
             indices of the lines to update relative to the overall linelist
         """
-        index = np.asarray(index, dtype=np.int16)
+        index = np.asarray(index, dtype=np.intp)
         species = species[index].astype("S8")
         atomic = atomic[index].T
 
+        # SMElib takes 32-bit indices. Selecting the lines above has already
+        # refused any index beyond the arrays, so the cast cannot wrap.
         _smelib.UpdateLineList(
             species,
             atomic,
-            index,
+            index.astype(np.intc),
         )
 
     def InputModel(self, teff, grav, vturb, atmo):
@@ -718,7 +734,8 @@ class SME_DLL:
         if vturb < 0:
             raise ValueError("Turbulence velocity must be positive or zero")
 
-        geometry = str(atmo["geom"]).upper()
+        # None is plane-parallel, as in InputModel
+        geometry = str(atmo["geom"] or "PP").upper()
         depth_scale = str(atmo["depth"]).upper()
         if geometry not in ("PP", "SPH"):
             raise ValueError("geometry must be PP or SPH")
@@ -1073,6 +1090,7 @@ class SME_DLL:
     def ResetDepartureCoefficients(self):
         """Reset departure coefficients from any previous call, to ensure LTE as default"""
         _smelib.ResetDepartureCoefficients()
+        self._nlte_departures_safe = None
 
     def GetNLTEflags(self):
         """Get an array that tells us which lines have been used with NLTE correction
